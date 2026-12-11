@@ -4107,7 +4107,7 @@ async function generateSpamFilterSubmenu() {
 ${formatSpamRules(rules)}
 
 <b>快捷操作:</b>
-• 直接发送关键词添加拦截规则
+• 点击「➕ 添加拦截关键词」后发送文字（仅下一条有效）
 • 发送 <code>清空默认</code> 清空所有默认规则
 • 发送 <code>max_links:N</code> 设置链接限制
 • 发送 <code>allow:关键词</code> 添加放行规则
@@ -4117,6 +4117,7 @@ ${formatSpamRules(rules)}
   const keyboard = {
     inline_keyboard: [
       [{ text: enabled ? '🔴 关闭过滤' : '🟢 开启过滤', callback_data: 'toggle_spam_filter' }],
+      [{ text: '➕ 添加拦截关键词', callback_data: 'add_block_keyword' }],
       [{ text: '🔑 关键词管理', callback_data: 'manage_keywords' }],
       [{ text: '🔄 重置为默认规则', callback_data: 'reset_spam_rules' }],
       [{ text: '◀️ 返回主菜单', callback_data: 'back_to_main' }]
@@ -4149,7 +4150,7 @@ ${formatKeywordList(regexes, 3)}
 ${formatKeywordList(allowRegexes, 3)}
 
 <b>管理方法:</b>
-• 添加拦截词：直接发送关键词
+• 添加拦截词：点击「➕ 添加拦截关键词」后发送文字
 • 添加放行词：<code>allow:关键词</code>
 • 添加正则：<code>regex:正则表达式</code>
 • 删除拦截词：<code>del:关键词</code>
@@ -4160,6 +4161,7 @@ ${formatKeywordList(allowRegexes, 3)}
 
   const keyboard = {
     inline_keyboard: [
+      [{ text: '➕ 添加拦截关键词', callback_data: 'add_block_keyword' }],
       [{ text: '📋 查看完整列表', callback_data: 'view_all_keywords' }],
       [{ text: '🗑️ 清空拦截词', callback_data: 'clear_keywords' }],
       [{ text: '🔄 恢复默认规则', callback_data: 'reset_spam_rules' }],
@@ -4626,6 +4628,38 @@ async function handleAdminCallback(callbackQuery) {
   const chatId = callbackQuery.message.chat.id;
   const messageId = callbackQuery.message.message_id;
   const adminChatId = String(callbackQuery.from.id); // 使用回调用户的 ID
+
+  // 添加入口只在当前管理员、聊天及话题内有效；其他菜单操作会退出输入模式。
+  const keywordThreadId = callbackQuery.message.message_thread_id || 1;
+  const keywordWaitKey = `block_keyword_wait:${adminChatId}:${chatId}:${keywordThreadId}`;
+  if (data !== 'noop') await KV.delete(keywordWaitKey);
+
+  if (data === 'add_block_keyword') {
+    const isPrivate = callbackQuery.message.chat.type === 'private';
+    const isGeneral = String(chatId) === GROUP_ID && keywordThreadId === 1;
+    if (!isPrivate && !isGeneral) {
+      return requestTelegram('answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: '请在私聊或 General 话题中添加拦截关键词',
+        show_alert: true
+      });
+    }
+    await requestTelegram('sendMessage', {
+      chat_id: chatId,
+      ...(callbackQuery.message.message_thread_id ? { message_thread_id: keywordThreadId } : {}),
+      text: '➕ 请在 5 分钟内发送要添加的拦截关键词。\n\n仅下一条普通文字有效，整条文字作为一个关键词。添加后自动退出。\n发送 /cancel、取消，或点击下方按钮退出。',
+      reply_markup: { inline_keyboard: [[{ text: '❌ 取消添加', callback_data: 'cancel_block_keyword' }]] }
+    });
+    await KV.put(keywordWaitKey, JSON.stringify({ expiresAt: Date.now() + 300000 }), { expirationTtl: 300 });
+    return requestTelegram('answerCallbackQuery', { callback_query_id: callbackQuery.id });
+  }
+
+  if (data === 'cancel_block_keyword') {
+    return requestTelegram('answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: '已取消添加拦截关键词'
+    });
+  }
 
   // 空操作（页码显示按钮等）
   if (data === 'noop') {
@@ -5540,6 +5574,37 @@ async function handleAdminMessage(message) {
   // 【关键词管理】检查是否允许添加关键词（只在 General 话题或私聊中）
   const canManageKeywords = !isInTopic || isInGeneralTopic;
 
+  // 仅显式点击添加按钮后消费一次输入，限定管理员、聊天和话题。
+  const keywordWaitKey = `block_keyword_wait:${adminChatId}:${contextChatId}:${message.message_thread_id || 1}`;
+  const keywordWait = await KV.get(keywordWaitKey);
+  if (keywordWait) {
+    const state = JSON.parse(keywordWait);
+    if (state.expiresAt <= Date.now() || text.startsWith('/') || text === '取消') {
+      await KV.delete(keywordWaitKey);
+      if (text.toLowerCase() === '/cancel' || text === '取消') {
+        return sendMessage({ ...getReplyTarget(), text: '❌ 已取消添加拦截关键词' });
+      }
+    } else if (text && !reply && canManageKeywords) {
+      // 在写规则前先退出模式，后续普通消息不会继续添加。
+      await KV.delete(keywordWaitKey);
+      const rules = await getSpamFilterRules();
+      if (!rules.keywords) rules.keywords = [];
+      if (rules.keywords.includes(text)) {
+        return sendMessage({ ...getReplyTarget(), text: '⚠️ 该拦截关键词已存在，已退出添加模式。' });
+      }
+      rules.keywords.push(text);
+      await setSpamFilterRules(rules);
+      return sendMessage({
+        ...getReplyTarget(),
+        text: `✅ 已添加拦截关键词：<code>${escapeHtml(text)}</code>\n已退出添加模式，继续添加请再次点击按钮。`,
+        parse_mode: 'HTML'
+      });
+    } else {
+      await KV.delete(keywordWaitKey);
+      return sendMessage({ ...getReplyTarget(), text: 'ℹ️ 已退出添加模式。请点击添加按钮后，直接发送一条文字，不要回复其他消息。' });
+    }
+  }
+
   // 【AI 置信度配置】检查是否在等待输入置信度阈值
   const aiConfidenceWaitKey = `ai_confidence_wait:${adminChatId}`;
   const isWaitingForAIConfidence = await KV.get(aiConfidenceWaitKey);
@@ -5878,31 +5943,6 @@ async function handleAdminMessage(message) {
     return sendMessage({ ...replyTarget, text: '⚠️ 请输入有效的数字。' });
   }
 
-  // 普通文本 - 添加为拦截关键词（如果不是命令）
-  // 【限制】只在 General 话题或私聊中允许添加关键词
-  if (!reply && text && !text.startsWith('/') && text.length > 0) {
-    const replyTarget = getReplyTarget();
-
-    if (!canManageKeywords) {
-      // 在用户话题中发送文本，不添加关键词，提示用户
-      return sendMessage({
-        ...replyTarget,
-        text: 'ℹ️ 关键词管理只能在 General 话题或私聊中进行。\n\n当前在用户话题中，消息将转发给该用户。'
-      });
-    }
-
-    // 检查是否在关键词管理上下文中
-    const rules = await getSpamFilterRules();
-    if (!rules.keywords) rules.keywords = [];
-
-    // 避免重复添加
-    if (!rules.keywords.includes(text)) {
-      rules.keywords.push(text);
-      await setSpamFilterRules(rules);
-      return sendMessage({ ...replyTarget, text: `✅ 已添加拦截关键词：<code>${escapeHtml(text)}</code>\n发送 del:${escapeHtml(text)} 删除`, parse_mode: 'HTML' });
-    }
-  }
-
   // 指令：/ban [ID] (支持回复或手输)
   if (text === '/ban' || text.startsWith('/ban ')) {
     const targetId = await getTargetId(message, '/ban');
@@ -6187,28 +6227,6 @@ async function handleAdminMessage(message) {
     if (!guestChatId && reply.text && reply.text.startsWith('✏️')) {
       guestChatId = await KV.get(scopedMessageMapKey) || await KV.get('msg-map-' + reply.message_id);
     }
-    // 情况 3：回复垃圾过滤菜单消息
-    if (!guestChatId && reply.text && reply.text.includes('🗑 <b>垃圾消息过滤设置</b>')) {
-      // 解析编辑内容
-      const newRules = parseSpamRulesEdit(text);
-      await setSpamFilterRules(newRules);
-
-      // 刷新菜单
-      const menu = await generateSpamFilterSubmenu();
-      await requestTelegram('editMessageText', {
-        chat_id: replyChatId || contextChatId || adminChatId,
-        message_id: reply.message_id,
-        text: menu.text,
-        parse_mode: 'HTML',
-        reply_markup: menu.reply_markup
-      });
-
-      return sendMessage({
-        ...(isInTopic ? { chat_id: contextChatId, message_thread_id: message.message_thread_id } : { chat_id: adminChatId }),
-        text: '✅ 垃圾过滤规则已更新'
-      });
-    }
-
     if (!guestChatId) {
       guestChatId = await KV.get(scopedMessageMapKey) || await KV.get('msg-map-' + reply.message_id);
     }
